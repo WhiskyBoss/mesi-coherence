@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MESI 快取一致性模擬器｜多核心 Cache Coherence</title>
+<style>
+:root{--bg:#0f1420;--card:#1a2233;--ink:#e8edf7;--mut:#93a2bd;--acc:#5eead4;--warn:#fbbf24;--bad:#f87171;--line:#2b3852}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:var(--bg);color:var(--ink);line-height:1.55}
+header{padding:20px 16px 4px;max-width:1100px;margin:auto}h1{font-size:1.5rem;margin:0 0 4px}.sub{color:var(--mut);font-size:.92rem}
+main{max-width:1100px;margin:auto;padding:12px 16px 32px;display:grid;gap:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px}.card h2{font-size:1.05rem;margin:0 0 10px}
+button{background:#243252;color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:9px 13px;font-size:.95rem;cursor:pointer;min-height:42px}
+button:active{transform:scale(.98)}button.primary{background:#0f766e;border-color:#14b8a6;font-weight:700}button.on{background:#155e75;border-color:var(--acc)}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
+label{font-size:.9rem;color:var(--mut)}select,input{background:#111a2c;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:8px;min-height:40px}
+#bus{background:#0b1020;border:1px solid var(--warn);border-radius:12px;padding:12px;text-align:center;font-family:ui-monospace,monospace;min-height:64px}
+#bus b{color:var(--warn);font-size:1.05rem}
+.cores{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+.core{background:#111a2c;border:1px solid var(--line);border-radius:12px;padding:12px}.core h3{margin:0 0 8px;font-size:1rem}
+.core.flash{box-shadow:0 0 0 3px var(--acc)}
+.line{display:flex;justify-content:space-between;gap:6px;border:1px solid var(--line);border-radius:9px;padding:7px 9px;margin:6px 0;font-family:ui-monospace,monospace;font-size:.85rem;background:#16203a}
+.line.empty{opacity:.45}
+.st{font-weight:800;padding:0 9px;border-radius:99px;color:#0b1020}
+.st-M{background:#f87171}.st-E{background:#fbbf24}.st-S{background:#93c5fd}.st-I{background:#64748b;color:#e2e8f0}
+.mem{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px}
+.mem div{background:#111a2c;border:1px solid var(--line);border-radius:10px;padding:9px;font-family:ui-monospace,monospace;font-size:.88rem}
+.mem b{color:var(--acc)}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:8px}
+.stat{background:#111a2c;border:1px solid var(--line);border-radius:10px;padding:10px}.stat b{display:block;font-size:1.25rem;color:var(--acc)}.stat span{font-size:.8rem;color:var(--mut)}
+#log{background:#0b1020;border:1px solid var(--line);border-radius:10px;padding:10px;height:190px;overflow:auto;font-family:ui-monospace,monospace;font-size:.8rem;white-space:pre-wrap}
+footer{max-width:1100px;margin:auto;padding:0 16px 28px;color:var(--mut);font-size:.82rem}
+.legend{display:flex;gap:12px;flex-wrap:wrap;font-size:.85rem;color:var(--mut)}
+@media(min-width:760px){h1{font-size:1.9rem}}
+</style>
+</head>
+<body>
+<header>
+<h1>🧠 MESI 快取一致性模擬器</h1>
+<p class="sub">2–4 顆核心、各有私有快取，經由單一匯流排（bus snooping）維持一致性。親手發出讀寫，或跑預設軌跡看 false sharing 如何打爆效能。</p>
+</header>
+<main>
+<section class="card">
+<h2>設定與操作</h2>
+<div class="row">
+<label>核心數 <select id="coreCount"><option>2</option><option>3</option><option selected>4</option></select></label>
+<button id="resetBtn">↺ 重置</button>
+</div>
+<div class="row">
+<label>核心 <select id="opCore"></select></label>
+<label>位址 <select id="opAddr"></select></label>
+<label>寫入值 <input id="opVal" type="number" value="1" style="width:80px"></label>
+<button class="primary" id="readBtn">讀取 Read</button>
+<button class="primary" id="writeBtn">寫入 Write</button>
+</div>
+<div class="row">
+<span class="sub">預設軌跡：</span>
+<button data-trace="falseSharing">False Sharing 假共享</button>
+<button data-trace="producerConsumer">Producer–Consumer</button>
+<button data-trace="pingPong">Ping-Pong 乒乓</button>
+<button data-trace="readShare">唯讀共享</button>
+<button id="stepBtn" hidden>下一步 ▶</button>
+<button id="playBtn" hidden>⏩ 全部播放</button>
+</div>
+<p class="sub" id="traceInfo"></p>
+<div class="legend">
+<span><span class="st st-M">M</span> Modified 已修改（獨占、髒）</span>
+<span><span class="st st-E">E</span> Exclusive 獨占（乾淨）</span>
+<span><span class="st st-S">S</span> Shared 共享（乾淨）</span>
+<span><span class="st st-I">I</span> Invalid 無效</span>
+</div>
+<p class="sub">位址配置：X、Y 同屬快取行 L0（false sharing 的元兇）；A、B 同屬 L1；C 屬 L2；D 屬 L3。每顆快取 4 行、全相聯、LRU 淘汰。</p>
+</section>
+
+<section class="card">
+<h2>匯流排 Bus</h2>
+<div id="bus">（閒置）</div>
+</section>
+
+<section class="card">
+<h2>各核心快取</h2>
+<div class="cores" id="cores"></div>
+</section>
+
+<section class="card">
+<h2>主記憶體 Memory</h2>
+<div class="mem" id="memory"></div>
+<p class="sub">注意：M 狀態的行被別人讀取或淘汰時才 writeback/flush 回記憶體；在此之前記憶體裡是舊值——一致性靠匯流排窺探（snooping）保證，不是靠記憶體永遠最新。</p>
+</section>
+
+<section class="card">
+<h2>統計</h2>
+<div class="stats">
+<div class="stat"><b id="stHits">0</b><span>快取命中</span></div>
+<div class="stat"><b id="stMiss">0</b><span>快取未命中</span></div>
+<div class="stat"><b id="stBus">0</b><span>匯流排交易</span></div>
+<div class="stat"><b id="stInv">0</b><span>Invalidations</span></div>
+<div class="stat"><b id="stWb">0</b><span>Writeback / Flush</span></div>
+<div class="stat"><b id="stTraffic">0 B</b><span>匯流排流量（行=64B）</span></div>
+</div>
+</section>
+
+<section class="card"><h2>交易紀錄</h2><div id="log"></div></section>
+
+<section class="card">
+<h2>狀態機速覽</h2>
+<ul>
+<li><b>讀取未命中 → BusRd</b>：無人持有得 <b>E</b>；有人持有則對方降為 <b>S</b>（M 者先 flush 最新值），自己得 <b>S</b>。</li>
+<li><b>寫入未命中 → BusRdX</b>（read-for-ownership）：使其他副本全部失效，自己得 <b>M</b>。</li>
+<li><b>S 狀態寫入 → BusUpgr</b>：只送失效訊號、不傳資料，升為 <b>M</b>。</li>
+<li><b>E 狀態寫入</b>：靜默升 <b>M</b>，零匯流排流量——這是 E 存在的意義。</li>
+<li><b>M 被淘汰 / 被 BusRd 窺探</b>：flush/writeback 回記憶體。</li>
+</ul>
+</section>
+</main>
+<footer>免責聲明：本頁為教育用途的簡化模擬。簡化之處：單一匯流排 snooping（真實多核心多用目錄式 directory 協定與片上網路）、無 store buffer / 寫入合併、無 MOESI 的 Owned 狀態、無預取與多層快取（L2/L3）、交易視為原子完成（無競態與 split transaction）、行大小以 64B 估算流量。非營利、僅供學習。</footer>
+<script>
+"use strict";
+/* ============ MESI core (pure logic, testable) ============ */
+// Addresses: each belongs to a cache line. X,Y share L0 (false sharing).
+var ADDRS={X:{line:"L0",init:0},Y:{line:"L0",init:0},A:{line:"L1",init:10},B:{line:"L1",init:20},C:{line:"L2",init:30},D:{line:"L3",init:40}};
+var LINE_ADDRS={}; Object.keys(ADDRS).forEach(function(a){(LINE_ADDRS[ADDRS[a].line]=LINE_ADDRS[ADDRS[a].line]||[]).push(a);});
+var LINE_SIZE=64;
+function createMESI(opts){
+  opts=opts||{};
+  var S={coreCount:opts.cores||4,cacheLines:opts.cacheLines||4,
+    memory:{},caches:[],clock:0,
+    stats:{hits:0,misses:0,busTransactions:0,invalidations:0,writebacks:0,trafficBytes:0,reads:0,writes:0},
+    log:[]};
+  function reset(cores){
+    if(cores)S.coreCount=cores;
+    S.memory={};Object.keys(ADDRS).forEach(function(a){S.memory[a]=ADDRS[a].init;});
+    S.caches=[];for(var i=0;i<S.coreCount;i++)S.caches.push(new Map()); // line -> {state,data:{addr:val},lastUsed}
+    S.clock=0;S.log=[];
+    S.stats={hits:0,misses:0,busTransactions:0,invalidations:0,writebacks:0,trafficBytes:0,reads:0,writes:0};
+  }
+  reset();
+  function lineOf(addr){return ADDRS[addr].line;}
+  function getLine(core,line){return S.caches[core].get(line)||null;}
+  function stateOf(core,addr){var l=getLine(core,lineOf(addr));return l?l.state:"I";}
+  function holders(line,except){
+    var out=[];S.caches.forEach(function(c,i){if(i!==except){var l=c.get(line);if(l&&l.state!=="I")out.push({core:i,line:l});}});
+    return out;
+  }
+  function writeback(core,lineId,entry,events,why){
+    LINE_ADDRS[lineId].forEach(function(a){S.memory[a]=entry.data[a];});
+    S.stats.writebacks++;S.stats.trafficBytes+=LINE_SIZE;
+    events.push({type:"Flush",core:core,line:lineId,detail:"C"+core+" flush "+lineId+" → memory ("+why+")"});
+  }
+  function ensureSlot(core,events){
+    var cache=S.caches[core];
+    if(cache.size<S.cacheLines)return;
+    // evict LRU (prefer I lines)
+    var victim=null,victimId=null;
+    cache.forEach(function(entry,id){
+      var score=entry.state==="I"?-1e9+entry.lastUsed:entry.lastUsed;
+      if(victim===null||score<victim){victim=score;victimId=id;}
+    });
+    var entry=cache.get(victimId);
+    if(entry.state==="M")writeback(core,victimId,entry,events,"eviction");
+    events.push({type:"Evict",core:core,line:victimId,detail:"C"+core+" 淘汰 "+victimId+"（"+entry.state+"）"});
+    cache.delete(victimId);
+  }
+  function fetchLineData(lineId){var d={};LINE_ADDRS[lineId].forEach(function(a){d[a]=S.memory[a];});return d;}
+  function bus(events,type,core,lineId,detail,dataTransfer){
+    S.stats.busTransactions++; if(dataTransfer)S.stats.trafficBytes+=LINE_SIZE;
+    events.push({type:type,core:core,line:lineId,detail:detail});
+  }
+  function read(core,addr){
+    var lineId=lineOf(addr),events=[],cache=S.caches[core],entry=cache.get(lineId);
+    S.clock++;S.stats.reads++;
+    if(entry&&entry.state!=="I"){
+      S.stats.hits++;entry.lastUsed=S.clock;
+      events.push({type:"Hit",core:core,line:lineId,detail:"C"+core+" read "+addr+" 命中（"+entry.state+"）= "+entry.data[addr]});
+      S.log.push.apply(S.log,events);
+      return {value:entry.data[addr],hit:true,state:entry.state,events:events};
+    }
+    S.stats.misses++;
+    var others=holders(lineId,core);
+    bus(events,"BusRd",core,lineId,"C"+core+" BusRd "+lineId+"（讀 "+addr+"）",true);
+    others.forEach(function(h){
+      if(h.line.state==="M"){writeback(h.core,lineId,h.line,events,"snooped BusRd");h.line.state="S";
+        events.push({type:"Transition",core:h.core,line:lineId,detail:"C"+h.core+" "+lineId+" M→S"});}
+      else if(h.line.state==="E"){h.line.state="S";
+        events.push({type:"Transition",core:h.core,line:lineId,detail:"C"+h.core+" "+lineId+" E→S"});}
+    });
+    ensureSlot(core,events);
+    var st=others.length?"S":"E";
+    var fresh={state:st,data:fetchLineData(lineId),lastUsed:S.clock};
+    cache.set(lineId,fresh);
+    events.push({type:"Fill",core:core,line:lineId,detail:"C"+core+" "+lineId+" I→"+st+"，"+addr+" = "+fresh.data[addr]});
+    S.log.push.apply(S.log,events);
+    return {value:fresh.data[addr],hit:false,state:st,events:events};
+  }
+  function write(core,addr,value){
+    var lineId=lineOf(addr),events=[],cache=S.caches[core],entry=cache.get(lineId);
+    S.clock++;S.stats.writes++;
+    if(entry&&entry.state==="M"){
+      S.stats.hits++;entry.data[addr]=value;entry.lastUsed=S.clock;
+      events.push({type:"Hit",core:core,line:lineId,detail:"C"+core+" write "+addr+"="+value+" 命中 M（靜默）"});
+      S.log.push.apply(S.log,events);return {hit:true,state:"M",events:events};
+    }
+    if(entry&&entry.state==="E"){
+      S.stats.hits++;entry.state="M";entry.data[addr]=value;entry.lastUsed=S.clock;
+      events.push({type:"Transition",core:core,line:lineId,detail:"C"+core+" write "+addr+"="+value+"：E→M 靜默升級（無匯流排交易）"});
+      S.log.push.apply(S.log,events);return {hit:true,state:"M",events:events};
+    }
+    if(entry&&entry.state==="S"){
+      S.stats.hits++;
+      bus(events,"BusUpgr",core,lineId,"C"+core+" BusUpgr "+lineId+"（S→M 升級，不傳資料）",false);
+      holders(lineId,core).forEach(function(h){h.line.state="I";S.stats.invalidations++;
+        events.push({type:"Invalidate",core:h.core,line:lineId,detail:"C"+h.core+" "+lineId+" S→I（失效）"});});
+      entry.state="M";entry.data[addr]=value;entry.lastUsed=S.clock;
+      events.push({type:"Transition",core:core,line:lineId,detail:"C"+core+" "+lineId+" S→M，"+addr+"="+value});
+      S.log.push.apply(S.log,events);return {hit:true,state:"M",events:events};
+    }
+    // miss: BusRdX (read for ownership)
+    S.stats.misses++;
+    var others=holders(lineId,core);
+    bus(events,"BusRdX",core,lineId,"C"+core+" BusRdX "+lineId+"（寫 "+addr+"，取得獨占權）",true);
+    others.forEach(function(h){
+      if(h.line.state==="M")writeback(h.core,lineId,h.line,events,"snooped BusRdX");
+      var from=h.line.state;h.line.state="I";S.stats.invalidations++;
+      events.push({type:"Invalidate",core:h.core,line:lineId,detail:"C"+h.core+" "+lineId+" "+from+"→I（失效）"});
+    });
+    ensureSlot(core,events);
+    var fresh={state:"M",data:fetchLineData(lineId),lastUsed:S.clock};
+    fresh.data[addr]=value;cache.set(lineId,fresh);
+    events.push({type:"Fill",core:core,line:lineId,detail:"C"+core+" "+lineId+" I→M，"+addr+"="+value});
+    S.log.push.apply(S.log,events);return {hit:false,state:"M",events:events};
+  }
+  function snapshot(){
+    return {coreCount:S.coreCount,memory:Object.assign({},S.memory),
+      caches:S.caches.map(function(c){var o={};c.forEach(function(e,id){o[id]={state:e.state,data:Object.assign({},e.data)};});return o;}),
+      stats:Object.assign({},S.stats)};
+  }
+  // Invariant checker: at most one M/E, S copies agree with memory, M value is authoritative.
+  function checkInvariants(){
+    var problems=[];
+    Object.keys(LINE_ADDRS).forEach(function(lineId){
+      var states=[];S.caches.forEach(function(c,i){var e=c.get(lineId);if(e&&e.state!=="I")states.push({core:i,state:e.state,data:e.data});});
+      var exclusive=states.filter(function(s){return s.state==="M"||s.state==="E";});
+      if(exclusive.length>1)problems.push(lineId+": multiple M/E");
+      if(exclusive.length===1&&states.length>1)problems.push(lineId+": M/E coexists with others");
+      states.filter(function(s){return s.state==="S"||s.state==="E";}).forEach(function(s){
+        LINE_ADDRS[lineId].forEach(function(a){if(s.data[a]!==S.memory[a])problems.push(lineId+"/"+a+": clean copy disagrees with memory");});
+      });
+    });
+    return problems;
+  }
+  var TRACES={
+    falseSharing:{name:"False Sharing 假共享",desc:"C0 只寫 X、C1 只寫 Y——邏輯上毫無共享，但 X/Y 同屬快取行 L0，每次寫入都使對方整行失效，行在兩核間乒乓。解法：padding 對齊到不同快取行。",
+      steps:[["w",0,"X",1],["w",1,"Y",1],["w",0,"X",2],["w",1,"Y",2],["w",0,"X",3],["w",1,"Y",3],["w",0,"X",4],["w",1,"Y",4]]},
+    producerConsumer:{name:"Producer–Consumer",desc:"C0 產生資料寫入 A，C1 讀取消費；接著 C0 更新，C1 再讀——每次交接都經 BusRd/BusRdX 與 flush。",
+      steps:[["w",0,"A",100],["r",1,"A"],["w",0,"A",200],["r",1,"A"],["r",1,"A"],["w",0,"A",300],["r",1,"A"]]},
+    pingPong:{name:"Ping-Pong 乒乓",desc:"兩核輪流寫同一個位址 A（真共享寫入）：每次都是 BusRdX + 對方失效 + flush，零命中。",
+      steps:[["w",0,"A",1],["w",1,"A",2],["w",0,"A",3],["w",1,"A",4],["w",0,"A",5],["w",1,"A",6]]},
+    readShare:{name:"唯讀共享",desc:"四核先後讀 A：第一個得 E、其餘加入後全體 S，之後全是命中、零失效。讀共享是 MESI 最舒服的場景。",
+      steps:[["r",0,"A"],["r",1,"A"],["r",2,"A"],["r",3,"A"],["r",0,"A"],["r",2,"A"]]}
+  };
+  function runStep(step){
+    var op=step[0],core=Math.min(step[1],S.coreCount-1),addr=step[2];
+    return op==="r"?read(core,addr):write(core,addr,step[3]);
+  }
+  function runTrace(name){
+    var t=TRACES[name];if(!t)return null;
+    var results=t.steps.map(runStep);
+    return {name:t.name,results:results,stats:Object.assign({},S.stats)};
+  }
+  return {state:S,read:read,write:write,reset:reset,snapshot:snapshot,stateOf:stateOf,
+    checkInvariants:checkInvariants,TRACES:TRACES,runTrace:runTrace,runStep:runStep,ADDRS:ADDRS,LINE_ADDRS:LINE_ADDRS};
+}
+/* ============ UI ============ */
+var sim=createMESI({cores:4});
+var $=function(id){return document.getElementById(id);};
+var traceQueue=[],playTimer=null;
+function log(m){var el=$("log");el.textContent+=m+"\n";el.scrollTop=el.scrollHeight;}
+function render(flashCore,busText){
+  var snap=sim.snapshot();
+  $("bus").innerHTML=busText?("<b>"+busText+"</b>"):"（閒置）";
+  var wrap=$("cores");wrap.innerHTML="";
+  snap.caches.forEach(function(cache,i){
+    var d=document.createElement("div");d.className="core"+(flashCore===i?" flash":"");
+    var html="<h3>核心 C"+i+"</h3>";
+    ["L0","L1","L2","L3"].forEach(function(lineId){
+      var e=cache[lineId];
+      var addrs=LINE_ADDRS[lineId].map(function(a){return a+"="+(e?e.data[a]:"–");}).join("  ");
+      html+="<div class='line"+(e?"":" empty")+"'><span>"+lineId+" · "+addrs+"</span><span class='st st-"+(e?e.state:"I")+"'>"+(e?e.state:"I")+"</span></div>";
+    });
+    d.innerHTML=html;wrap.appendChild(d);
+  });
+  var mem=$("memory");mem.innerHTML="";
+  Object.keys(ADDRS).forEach(function(a){
+    var d=document.createElement("div");
+    d.innerHTML=a+"（"+ADDRS[a].line+"）<br><b>"+snap.memory[a]+"</b>";
+    mem.appendChild(d);
+  });
+  $("stHits").textContent=snap.stats.hits;$("stMiss").textContent=snap.stats.misses;
+  $("stBus").textContent=snap.stats.busTransactions;$("stInv").textContent=snap.stats.invalidations;
+  $("stWb").textContent=snap.stats.writebacks;$("stTraffic").textContent=snap.stats.trafficBytes+" B";
+  // refresh core selector
+  var sel=$("opCore"),cur=sel.value;sel.innerHTML="";
+  for(var i=0;i<snap.coreCount;i++){var o=document.createElement("option");o.value=i;o.textContent="C"+i;sel.appendChild(o);}
+  if(cur&&+cur<snap.coreCount)sel.value=cur;
+}
+function showEvents(res,core){
+  var busEv=res.events.filter(function(e){return e.type.indexOf("Bus")===0;});
+  res.events.forEach(function(e){log("  "+e.detail);});
+  render(core,busEv.length?busEv.map(function(e){return e.detail;}).join("<br>"):"（無匯流排交易：命中/靜默升級）");
+}
+function doRead(){var c=+$("opCore").value,a=$("opAddr").value;
+  log("▶ C"+c+" READ "+a);showEvents(sim.read(c,a),c);}
+function doWrite(){var c=+$("opCore").value,a=$("opAddr").value,v=parseInt($("opVal").value,10)||0;
+  log("▶ C"+c+" WRITE "+a+" = "+v);showEvents(sim.write(c,a,v),c);
+  $("opVal").value=v+1;}
+$("readBtn").onclick=doRead;$("writeBtn").onclick=doWrite;
+$("resetBtn").onclick=function(){stopPlay();traceQueue=[];$("stepBtn").hidden=true;$("playBtn").hidden=true;
+  sim.reset(parseInt($("coreCount").value,10));$("log").textContent="";$("traceInfo").textContent="";
+  log("已重置："+sim.state.coreCount+" 核心，快取全 I，記憶體為初始值。");render();};
+$("coreCount").onchange=function(){$("resetBtn").onclick();};
+Object.keys(ADDRS).forEach(function(a){var o=document.createElement("option");o.value=a;
+  o.textContent=a+"（"+ADDRS[a].line+"）";$("opAddr").appendChild(o);});
+document.querySelectorAll("[data-trace]").forEach(function(b){
+  b.onclick=function(){
+    stopPlay();sim.reset(parseInt($("coreCount").value,10));$("log").textContent="";
+    var t=sim.TRACES[b.dataset.trace];
+    traceQueue=t.steps.slice();
+    $("traceInfo").textContent="軌跡「"+t.name+"」共 "+t.steps.length+" 步。"+t.desc;
+    $("stepBtn").hidden=false;$("playBtn").hidden=false;
+    log("載入軌跡："+t.name+"（按「下一步」逐步執行）");render();
+  };
+});
+function stepOnce(){
+  if(!traceQueue.length){$("stepBtn").hidden=true;$("playBtn").hidden=true;
+    log("軌跡結束。統計："+JSON.stringify(sim.snapshot().stats));return false;}
+  var s=traceQueue.shift();
+  log("▶ C"+s[1]+" "+(s[0]==="r"?"READ "+s[2]:"WRITE "+s[2]+" = "+s[3]));
+  showEvents(sim.runStep(s),Math.min(s[1],sim.state.coreCount-1));
+  if(!traceQueue.length){$("stepBtn").hidden=true;$("playBtn").hidden=true;
+    log("軌跡結束。統計：匯流排交易 "+sim.state.stats.busTransactions+"、失效 "+sim.state.stats.invalidations+"、writeback "+sim.state.stats.writebacks+"。");}
+  return true;
+}
+$("stepBtn").onclick=stepOnce;
+function stopPlay(){if(playTimer)clearInterval(playTimer);playTimer=null;}
+$("playBtn").onclick=function(){stopPlay();playTimer=setInterval(function(){if(!stepOnce())stopPlay();},700);};
+log("提示：先讓 C0 讀 A（得 E），再 C0 寫 A（靜默 E→M），接著 C1 讀 A（BusRd + flush，雙雙變 S），最後 C1 寫 A（BusUpgr 使 C0 失效）。");
+render();
+window.__app={createMESI:createMESI,sim:sim,render:render,ADDRS:ADDRS,LINE_ADDRS:LINE_ADDRS};
+</script>
+</body>
+</html>
